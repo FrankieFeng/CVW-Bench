@@ -1,0 +1,12 @@
+kit/
+  chainmaker                 四节点测试版，支持 VM/Gas/运行池日志
+  sender                     SDK head/run准备/collect（实际运行器兼容版）
+  cmc                        parallel invoke，证书模式
+  relay                      固定参数本地转发及 ids/acks/pool
+  dynamic                    动态参数重签代理，见 four-node/proxy
+  vm-test                    单 VM Go 测试程序 TestVMOnlyBenchmark
+  native/libwasmer.so
+  guest/<contract>.wasm
+  inputs/<contract>_<method>-case.json
+  config-template/node1..node4/wx-orgN.chainmaker.org/
+    chainmaker.yml log.yml chainconfig/bc1.yml certs/

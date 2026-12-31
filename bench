@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+import os,sys,argparse,json,hashlib,shutil,csv,subprocess,tempfile,fcntl,signal
+from pathlib import Path as P
+os.umask(0o077)
+root=P(__file__).resolve().parent
+runner=root/'four-node/runner'
+p=argparse.ArgumentParser(description='CVW-Bench 1.0')
+p.add_argument('layer',choices=['single-vm','four-node'])
+for k in ['pack','out','chainmaker','native','wasm','certs','vm-test']:
+ p.add_argument('--'+k,type=P)
+p.add_argument('--contract',default='erc721')
+p.add_argument('--method',default='ownerOf',help='method or comma-separated contract.method or all')
+for k,n in [('count',20000),('threads',20),('interval',20),('batches',None)]:
+ p.add_argument('--'+k,type=int,default=n)
+p.add_argument('--cpu',help='taskset CPU list')
+p.add_argument('--resume',action='store_true')
+g=p.add_mutually_exclusive_group(required=True)
+for k in ['register','validate-only','dry-run','run','smoke','stop']:
+ g.add_argument('--'+k,action='store_true')
+a=p.parse_args()
+if not __debug__:p.error('assertions required')
+vm=a.layer=='single-vm'
+if a.stop:
+ if not a.out:p.error('--out required')
+ (a.out/'STOP').touch()
+ sys.exit()
+if a.smoke:a.count=40
+if vm:a.count,a.threads,a.interval=100,1,0
+batches=a.batches if a.batches is not None else (5 if vm and not a.smoke else 1)
+if min(a.count,a.threads,batches)<1 or a.interval<0 or a.count%a.threads:p.error('invalid protocol')
+methods=[r['contract']+'.'+r['method'] for r in csv.DictReader(open(runner/'payload-plain/adapters-v2/METHOD_MATRIX.csv'))]
+sel=methods if a.method=='all' else [x if '.' in x else a.contract+'.'+x for x in a.method.split(',')]
+if not set(sel)<=set(methods) or len(set(sel))!=len(sel):p.error('invalid method')
+plan=dict(layer=a.layer,methods=sel,count=a.count,threads=a.threads,interval=a.interval,batches=batches,cpu=a.cpu)
+print(json.dumps(plan),flush=True)
+if a.dry_run:sys.exit()
+if not a.pack:p.error('--pack required')
+kit=a.pack.resolve()
+files={'native/libwasmer.so':a.native or kit/'native/libwasmer.so'}
+for n in (['vm-test'] if vm else ['chainmaker','cmc','relay','dynamic','sender']):
+ f=getattr(a,n.replace('-','_'),None) or kit/n
+ if not os.access(f,os.X_OK):p.error('missing executable '+n)
+ files[n]=f
+dirs={'guest':a.wasm or kit/'guest','inputs':kit/'inputs'}
+if not vm:dirs['config-template']=a.certs or kit/'config-template'
+def sha(f):
+ with f.open('rb') as s:return hashlib.file_digest(s,'sha256').hexdigest()
+hashes={n:sha(f) for n,f in files.items()}
+for n,d in dirs.items():
+ if not d.is_dir():p.error('missing '+n)
+ for f in d.rglob('*'):
+  if f.is_file():hashes[n+'/'+str(f.relative_to(d))]=sha(f)
+for m in sel:
+ for c in (['identity','erc721','exchange'] if m.startswith('exchange.') else [m.split('.')[0]]):
+  if 'guest/'+c+'.wasm' not in hashes:p.error('missing wasm '+c)
+ if 'inputs/'+m.replace('.','_')+'-case.json' not in hashes:p.error('missing fixture '+m)
+lock=kit/(a.layer+'.lock.json')
+if a.register:
+ with lock.open('x') as f:json.dump(hashes,f,sort_keys=True)
+ sys.exit()
+if hashes!=json.loads(lock.read_text()):p.error('artifact mismatch')
+if a.validate_only:print('PASS');sys.exit()
+if not a.out:p.error('--out required')
+out=a.out.resolve()
+out.mkdir(parents=True,exist_ok=a.resume)
+guard=(out/'lock').open('a')
+fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+plan['registry']=sha(lock)
+meta=out/'plan.json'
+if meta.exists():
+ if json.loads(meta.read_text())!=plan:p.error('resume mismatch')
+else:meta.write_text(json.dumps(plan))
+rows=[]
+def summary():
+ keys=sorted(set().union(*(r.keys() for r in rows)))
+ with (out/'summary.csv').open('w') as f:
+  w=csv.DictWriter(f,keys);w.writeheader();w.writerows(rows)
+ (out/'summary.md').write_text('|method|batch|status|'+('Invoke' if vm else 'VM-log')+' TPS|\n|---|---|---|---|\n'+''.join('|{method}|{batch}|{status}|{tps}|\n'.format(**r) for r in rows))
+for m in sel:
+ for i in range(1,batches+1):
+  case=out/m/str(i)
+  done=case/'passed.json'
+  if done.exists():rows.append(json.loads(done.read_text()));summary();continue
+  if (out/'STOP').exists():sys.exit('stopped')
+  case.mkdir(parents=True,exist_ok=True)
+  d=P(tempfile.mkdtemp(dir=case))
+  r=d/'runner';shutil.copytree(runner,r)
+  pack=r/'payload-plain'
+  for n,f in dirs.items():(pack/n).symlink_to(f.resolve())
+  for n,f in files.items():
+   dest=pack/'bin'/n if n in ('vm-test','chainmaker') else pack/n if '/' in n else r/n
+   dest.parent.mkdir(exist_ok=True)
+   if '/' in n:shutil.copy2(f,dest)
+   else:dest.symlink_to(f.resolve())
+  (d/'sha').write_text(hashes['native/libwasmer.so']+' '+hashes.get('chainmaker',''))
+  env=dict(PATH=os.environ['PATH'],HOME=os.environ['HOME'],STEP51_VARIANT='R0',COUNT=str(a.count),THREADS=str(a.threads),INTERVAL=str(a.interval),DYNAMIC=str(int(m in (r/'writes').read_text().split())))
+  cmd=[sys.executable,'-B',str(r/'case.py'),a.layer,m,str(out)]
+  with (d/'driver.log').open('w') as f:
+   rc=subprocess.call((['taskset','-c',a.cpu] if a.cpu else [])+cmd,cwd=d,env=env,stdout=f,stderr=subprocess.STDOUT)
+  row=dict(method=m,batch=i,path=str(d.relative_to(out)),status='FAIL',tps='NA')
+  if not rc:
+   row.update(json.loads((d/'result.json').read_text()))
+   if row['status']=='PASS':
+    (d/'pass.tmp').write_text(json.dumps(row));(d/'pass.tmp').replace(done)
+  rows.append(row);print(row,flush=True);summary()
+sys.exit(int(any(r['status']!='PASS' for r in rows)))

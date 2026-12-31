@@ -1,0 +1,16 @@
+erc721.approve
+erc721.mint
+erc721.mint2
+erc721.setApprovalForAll2
+erc721.transferFrom
+exchange.buyNow
+fact.save
+fact.saveAndFindByFileHash
+identity.addWriteList
+identity.alterAdminAddress
+identity.removeWriteList
+itinerary.save
+itinerary.saveAndQueryHistory
+raffle.raffle
+raffle.registRaffle
+raffle.registerAll
